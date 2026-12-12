@@ -1,0 +1,229 @@
+name: Bluesky - Restore sessions and post videos
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Max accounts to restore this run (0 = all rows marked logged in)"
+        required: false
+        default: "0"
+      api_level:
+        description: "Android API level for the fresh emulator (Bluesky needs 32 or newer)"
+        type: choice
+        default: "33"
+        options:
+          - "32"
+          - "33"
+          - "34"
+          - "35"
+      post_videos:
+        description: "Post from the PostPlan tab (images + videos from Mega) after restoring"
+        type: boolean
+        default: true
+      max_videos:
+        description: "Max posts per account this run (0 = use posts_per_account from the Settings tab)"
+        required: false
+        default: "0"
+      retry_failed:
+        description: "Also retry PostPlan rows whose status is failed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    env:
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull accounts from the Credentials tab
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
+      - name: List accounts marked logged in
+        id: p
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '0' }}
+        run: |
+          ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode loggedin --limit "$LIMIT")"
+          echo "Row numbers to restore: $ROWS"
+          echo "rows=$ROWS" >> "$GITHUB_OUTPUT"
+
+  restore:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]'
+    name: Restore + post row ${{ matrix.idx }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        idx: ${{ fromJSON(needs.prepare.outputs.rows) }}
+    env:
+      IDX: ${{ matrix.idx }}
+      RCLONE_REMOTE: mega
+      MEGA_FILE: blueskyapk/bluesky-backup.zip
+      MEGA_BACKUP_DIR: blueskybackup
+      # --- posting from Mega (change the folder names to yours) ---
+      MEGA_POST_DIR: postmedia
+      MEGA_DONE_DIR: postmedia_posted
+      RUN_TOKEN: ${{ github.run_id }}-${{ matrix.idx }}
+      API_LEVEL: ${{ github.event.inputs.api_level || '33' }}
+      POST_VIDEOS: ${{ github.event.inputs.post_videos || 'true' }}
+      MAX_VIDEOS: ${{ github.event.inputs.max_videos || '0' }}
+      RETRY_FAILED: ${{ github.event.inputs.retry_failed || 'false' }}
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pull accounts from the Credentials tab
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
+
+      - name: Load account row
+        run: |
+          python3 blueskyworkflow/csvtool.py get "$IDX"
+          python3 blueskyworkflow/csvtool.py restoredevice "$IDX"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install rclone
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
+
+      - name: Install posting tools (gspread, ffmpeg check)
+        if: ${{ env.POST_VIDEOS == 'true' }}
+        run: |
+          pip install -q -U gspread google-auth
+          ffmpeg -version | head -1
+
+      - name: Resolve device profile
+        run: bash scripts/resolve-device.sh
+
+      - name: Find this account's session backup on Mega
+        id: chk
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          SAFE_USER="$(printf '%s' "$BSKY_USER" | tr -c 'A-Za-z0-9._@-' '_')"
+          BACKUP_NAME="${CHOICE} - ${SAFE_USER}.session.tar.zst"
+          echo "BACKUP_NAME=$BACKUP_NAME" >> "$GITHUB_ENV"
+          echo "== Backups on Mega =="
+          rclone lsf "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" || true
+          if rclone lsf "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" | grep -Fxq "$BACKUP_NAME"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No backup named '$BACKUP_NAME' found"
+          fi
+
+      - name: Check PostPlan + Settings (open images/videos left)
+        if: ${{ env.POST_VIDEOS == 'true' }}
+        continue-on-error: true
+        run: |
+          python3 scripts/bsky_post.py --settings
+          python3 scripts/bsky_post.py --counts
+
+      - name: Download session backup + Bluesky APK from Mega
+        if: steps.chk.outputs.exists == 'true'
+        run: |
+          mkdir -p session apk
+          timeout 600 rclone copyto "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" session/bluesky-session.tar.zst --retries 5 -v
+          timeout 900 rclone copyto "${RCLONE_REMOTE}:${MEGA_FILE}" apk/bluesky-backup.zip --retries 5 -v --stats 10s --stats-one-line
+          unzip -o apk/bluesky-backup.zip -d apk/bluesky
+          ls -l session
+
+      - name: Fresh emulator, install Bluesky, spoof, restore session, post from Mega
+        id: ensure
+        if: steps.chk.outputs.exists == 'true'
+        continue-on-error: true
+        env:
+          BSKY_SHOT: restored_logged_in.png
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ github.event.inputs.api_level || '33' }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 2048M
+          disk-size: 8G
+          emulator-boot-timeout: 600
+          pre-emulator-launch-script: |
+            bash scripts/patch-avd.sh
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
+          disable-animations: true
+          script: bash scripts/session-restore.sh
+
+      - name: Write result for this row
+        if: always()
+        env:
+          BACKUP_EXISTS: ${{ steps.chk.outputs.exists }}
+        run: |
+          mkdir -p results
+          if [ "$BACKUP_EXISTS" = "false" ]; then
+            FINAL=failed
+          elif [ -f screenshots/login_status.txt ]; then
+            FINAL="$(cat screenshots/login_status.txt)"
+          else
+            echo "emulator/infrastructure problem - leaving this row unchanged"
+            exit 0
+          fi
+          python3 blueskyworkflow/csvtool.py result "$IDX" "$FINAL" "${CHOICE:-}" results
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restore-shots-${{ matrix.idx }}
+          path: screenshots/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload row result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-restore-${{ matrix.idx }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  update-sheet:
+    needs: [prepare, restore]
+    if: always() && needs.prepare.outputs.rows != '[]'
+    runs-on: ubuntu-latest
+    env:
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download row results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Write results to the Credentials tab (status + device)
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
+          python3 blueskyworkflow/csvtool.py apply results
+          python3 blueskyworkflow/sheetsync.py push
