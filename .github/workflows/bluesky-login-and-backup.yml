@@ -1,0 +1,279 @@
+name: Bluesky - Login accounts from Google Sheet + Backup session to Mega
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Device to spoof (random = a random one per account; a device already in the sheet row wins)"
+        type: choice
+        default: "random"
+        options:
+          - "random"
+          - "Infinix Smart 8 Plus"
+          - "Infinix Hot 40 Pro"
+          - "Infinix Note 30"
+          - "Samsung Galaxy S24 Ultra"
+          - "Samsung Galaxy S23"
+          - "Samsung Galaxy A54 5G"
+          - "Samsung Galaxy A15"
+          - "Samsung Galaxy M34 5G"
+          - "vivo V29"
+          - "vivo V27"
+          - "vivo Y36"
+          - "vivo Y27"
+          - "vivo X90 Pro"
+      api_level:
+        description: "Android API level (Bluesky needs 32 or newer)"
+        type: choice
+        default: "33"
+        options:
+          - "32"
+          - "33"
+          - "34"
+          - "35"
+      limit:
+        description: "Max accounts to process this run (0 = all pending)"
+        required: false
+        default: "0"
+      retry_blocked:
+        description: "Also retry rows marked wrong password / suspended / 2FA (normally skipped until you fix them)"
+        type: boolean
+        default: false
+      build_number:
+        description: "Optional: override Build number (leave empty to use the preset; avoid | and &)"
+        required: false
+        default: ""
+
+# nothing is committed to GitHub any more: accounts live in the Google Sheet (Credentials tab)
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    env:
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull accounts from the Credentials tab
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
+      - name: List accounts that still need login
+        id: p
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '0' }}
+          RETRY_BLOCKED: ${{ github.event.inputs.retry_blocked || 'false' }}
+        run: |
+          EXTRA=""
+          if [ "$RETRY_BLOCKED" = "true" ]; then EXTRA="--include-blocked"; fi
+          ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode pending --limit "$LIMIT" $EXTRA)"
+          echo "Row numbers to process: $ROWS"
+          echo "rows=$ROWS" >> "$GITHUB_OUTPUT"
+
+  login:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]'
+    name: Login row ${{ matrix.idx }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        idx: ${{ fromJSON(needs.prepare.outputs.rows) }}
+    env:
+      IDX: ${{ matrix.idx }}
+      INPUT_DEVICE: ${{ github.event.inputs.device || 'random' }}
+      API_LEVEL: ${{ github.event.inputs.api_level || '33' }}
+      BUILD_OVERRIDE: ${{ github.event.inputs.build_number }}
+      RCLONE_REMOTE: mega
+      MEGA_FILE: blueskyapk/bluesky-backup.zip
+      MEGA_BACKUP_DIR: blueskybackup
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pull accounts from the Credentials tab
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull
+
+      - name: Load account row + pick device
+        run: |
+          python3 blueskyworkflow/csvtool.py get "$IDX"
+          python3 blueskyworkflow/csvtool.py device "$IDX" "$INPUT_DEVICE"
+
+      - name: Resolve device profile
+        run: bash scripts/resolve-device.sh
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install rclone
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
+
+      - name: Download Bluesky APK from Mega (rclone)
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          mkdir -p ~/.config/rclone apk
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          timeout 900 rclone copyto "${RCLONE_REMOTE}:${MEGA_FILE}" apk/bluesky-backup.zip --retries 5 -v --stats 10s --stats-one-line
+          unzip -o apk/bluesky-backup.zip -d apk/bluesky
+          echo "== Extracted files =="
+          find apk/bluesky -type f \( -name '*.apk' -o -name 'version.txt' \)
+
+      - name: Start Emulator, Install Bluesky, Spoof, Login
+        id: emu
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ github.event.inputs.api_level || '33' }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 2048M
+          disk-size: 8G
+          emulator-boot-timeout: 600
+          pre-emulator-launch-script: |
+            bash scripts/patch-avd.sh
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
+          disable-animations: true
+          script: bash scripts/run-all.sh
+
+      - name: Read login result
+        id: login
+        if: always()
+        run: |
+          S="$(cat screenshots/login_status.txt 2>/dev/null || echo 'failed - emulator error')"
+          echo "status=$S" >> "$GITHUB_OUTPUT"
+          echo "profile: $(cat screenshots/profile_status.txt 2>/dev/null || echo 'not run yet')"
+          echo "login status: $S"
+          echo "reason: $(cat screenshots/login_reason.txt 2>/dev/null || echo 'emulator step ended before login finished')"
+
+      - name: Set up profile (avatar, display name, bio, pronouns) from the sheet
+        id: profile
+        if: always() && steps.login.outputs.status == 'logged in'
+        continue-on-error: true
+        env:
+          PRONOUNS: she/her
+        run: python3 blueskyworkflow/setprofile.py
+
+      - name: Stage session backup (only the logged-in app data, a few MB)
+        id: pack
+        if: always() && steps.login.outputs.status == 'logged in'
+        continue-on-error: true
+        run: |
+          SAFE_USER="$(printf '%s' "$BSKY_USER" | tr -c 'A-Za-z0-9._@-' '_')"
+          BACKUP_NAME="${CHOICE} - ${SAFE_USER}.session.tar.zst"
+          echo "BACKUP_NAME=$BACKUP_NAME" >> "$GITHUB_ENV"
+          echo "backup name: '$BACKUP_NAME'"
+          echo "== session/ folder on the runner =="
+          ls -la session/ 2>&1 || true
+          [ -s session/bluesky-session.tar.zst ] || { echo "session archive was not created"; exit 1; }
+
+      - name: Upload session backup to Mega
+        id: upload
+        if: always() && steps.pack.outcome == 'success'
+        continue-on-error: true
+        run: |
+          echo "== Mega storage (full storage is the usual reason uploads fail) =="
+          rclone about "${RCLONE_REMOTE}:" 2>&1 || true
+          LOCAL_SIZE="$(stat -c %s session/bluesky-session.tar.zst)"
+          echo "local archive: $LOCAL_SIZE bytes -> ${MEGA_BACKUP_DIR}/${BACKUP_NAME}"
+          OK=0
+          for TRY in 1 2 3; do
+            echo "== upload attempt $TRY =="
+            timeout 600 rclone copyto session/bluesky-session.tar.zst "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" \
+              --retries 3 --low-level-retries 10 -v > upload_log.txt 2>&1
+            tail -25 upload_log.txt
+            # verify: the file must really be on Mega with the same size
+            REMOTE_SIZE="$(rclone lsf --format sp "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" 2>/dev/null | grep -F ";${BACKUP_NAME}" | head -1 | cut -d';' -f1)"
+            echo "size on Mega: ${REMOTE_SIZE:-<not found>}"
+            if [ "$REMOTE_SIZE" = "$LOCAL_SIZE" ]; then OK=1; break; fi
+            sleep $((TRY * 20))
+          done
+          if [ "$OK" -eq 1 ]; then
+            echo "== Backups now on Mega =="
+            rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}"
+          else
+            if grep -qiE "quota|storage|full|-17" upload_log.txt; then
+              echo "reason=failed - mega storage full" >> "$GITHUB_OUTPUT"
+            else
+              echo "reason=failed - backup upload" >> "$GITHUB_OUTPUT"
+            fi
+            exit 1
+          fi
+
+      - name: Write result for this row
+        if: always()
+        env:
+          LOGIN_STATUS: ${{ steps.login.outputs.status }}
+          PACK_OUTCOME: ${{ steps.pack.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          UPLOAD_REASON: ${{ steps.upload.outputs.reason }}
+        run: |
+          FINAL="${LOGIN_STATUS:-failed - emulator error}"
+          if [ "$LOGIN_STATUS" = "logged in" ]; then
+            if [ "$PACK_OUTCOME" != "success" ]; then
+              FINAL="failed - backup pack"
+            elif [ "$UPLOAD_OUTCOME" != "success" ]; then
+              FINAL="${UPLOAD_REASON:-failed - backup upload}"
+            fi
+          fi
+          echo "final status for row: $FINAL"
+          python3 blueskyworkflow/csvtool.py result "$IDX" "$FINAL" "${CHOICE:-}" results
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-${{ matrix.idx }}
+          path: |
+            screenshots/
+            upload_log.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload row result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.idx }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 1
+
+  update-sheet:
+    needs: [prepare, login]
+    if: always() && needs.prepare.outputs.rows != '[]'
+    runs-on: ubuntu-latest
+    env:
+      GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download row results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Write results to the Credentials tab (status + device)
+        run: |
+          pip install -q gspread google-auth
+          python3 blueskyworkflow/sheetsync.py pull      # fresh copy of the sheet as a local CSV
+          python3 blueskyworkflow/csvtool.py apply results   # csvtool applies the row results to that CSV
+          python3 blueskyworkflow/sheetsync.py push      # changed status/device cells go back to the sheet
