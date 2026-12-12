@@ -39,8 +39,18 @@ jobs:
       rows: ${{ steps.p.outputs.rows }}
     env:
       GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+      SHEET_ID: ${{ secrets.SHEET_ID }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check required files exist
+        run: |
+          missing=0
+          for f in blueskyworkflow/csvtool.py blueskyworkflow/sheetsync.py blueskyworkflow/sheets.py scripts/bsky_post.py; do
+            if [ -f "$f" ]; then echo "ok      $f"; else echo "MISSING $f"; missing=1; fi
+          done
+          echo "== blueskyworkflow/ =="; ls -la blueskyworkflow || true
+          echo "== scripts/ =="; ls -la scripts || true
+          [ "$missing" = 0 ] || { echo "Add the missing file(s) above to the repo (same branch) and run again"; exit 1; }
       - name: Pull accounts from the Credentials tab
         run: |
           pip install -q gspread google-auth
@@ -79,10 +89,22 @@ jobs:
       MAX_VIDEOS: ${{ github.event.inputs.max_videos || '0' }}
       RETRY_FAILED: ${{ github.event.inputs.retry_failed || 'false' }}
       GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+      SHEET_ID: ${{ secrets.SHEET_ID }}
+      PYTHONPATH: blueskyworkflow
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Check required files exist
+        run: |
+          missing=0
+          for f in blueskyworkflow/csvtool.py blueskyworkflow/sheetsync.py blueskyworkflow/sheets.py scripts/bsky_post.py; do
+            if [ -f "$f" ]; then echo "ok      $f"; else echo "MISSING $f"; missing=1; fi
+          done
+          echo "== blueskyworkflow/ =="; ls -la blueskyworkflow || true
+          echo "== scripts/ =="; ls -la scripts || true
+          [ "$missing" = 0 ] || { echo "Add the missing file(s) above to the repo (same branch) and run again"; exit 1; }
 
       - name: Pull accounts from the Credentials tab
         run: |
@@ -212,8 +234,18 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GSHEET_SA_JSON: ${{ secrets.GSHEET_SA_JSON }}
+      SHEET_ID: ${{ secrets.SHEET_ID }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check required files exist
+        run: |
+          missing=0
+          for f in blueskyworkflow/csvtool.py blueskyworkflow/sheetsync.py blueskyworkflow/sheets.py scripts/bsky_post.py; do
+            if [ -f "$f" ]; then echo "ok      $f"; else echo "MISSING $f"; missing=1; fi
+          done
+          echo "== blueskyworkflow/ =="; ls -la blueskyworkflow || true
+          echo "== scripts/ =="; ls -la scripts || true
+          [ "$missing" = 0 ] || { echo "Add the missing file(s) above to the repo (same branch) and run again"; exit 1; }
       - name: Download row results
         uses: actions/download-artifact@v4
         continue-on-error: true
