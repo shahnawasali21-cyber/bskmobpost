@@ -11,7 +11,7 @@ The sheet must be shared with the service account's e-mail (Editor).
 import json, os, random, time
 import gspread
 
-DEFAULT_SHEET_ID = "PASTE_YOUR_SHEET_ID_HERE"
+DEFAULT_SHEET_ID = "1z0vvEOO8IVtwT38kM8Tkhvd81SaOMz6nU8HtvnHqoWQ"
 
 
 def retry(fn, *a, tries=6, **kw):
